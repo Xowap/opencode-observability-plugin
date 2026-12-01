@@ -174,7 +174,10 @@ export const attempt = async <T>(lookup: () => Promise<T> | T) => {
 /**
  * Builds the workspace context for a directory. `native` resolves what the
  * host application already knows (OpenCode's session location, project and
- * VCS view); it wins over git for overlapping fields such as the branch.
+ * VCS view) and fills the gaps git leaves. git is authoritative for the
+ * directory itself: it wins on overlapping fields (a detached HEAD stays
+ * branchless), and outside a repository host VCS fields are dropped, since
+ * the host may describe a different checkout than the session's.
  */
 export const collectWorkspaceContext = async (input: {
   directory: string | undefined;
@@ -187,16 +190,15 @@ export const collectWorkspaceContext = async (input: {
       ? attempt(() => collectGitContext(directory))
       : undefined,
   ]);
-  const merged: WorkspaceContext = {
-    directory,
-    ...gitContext,
-  };
+  const inRepository = gitContext?.gitRoot !== undefined;
+  const merged: WorkspaceContext = { directory };
   for (const [key, value] of Object.entries<unknown>(native ?? {})) {
-    if (value !== undefined) {
+    const vcsField = key.startsWith("git") || key === "vcsProvider";
+    if (value !== undefined && (inRepository || !vcsField)) {
       Object.assign(merged, { [key]: value });
     }
   }
-  return merged;
+  return { ...merged, ...gitContext } satisfies WorkspaceContext;
 };
 
 /** Trace tags derived from the context, for one-click filtering in Langfuse. */

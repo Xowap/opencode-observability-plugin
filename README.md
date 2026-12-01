@@ -103,7 +103,7 @@ Every trace records where the session was working, so traces can be filtered by 
 | `workspaceID`                          | OpenCode location         | `wrk_...`                                       |
 | `projectDirectory`, `projectCanonical` | OpenCode project          | `/home/me/src/widgets`                          |
 | `vcsProvider`                          | OpenCode VCS              | `git`                                           |
-| `gitBranch`                            | OpenCode VCS, else git    | `feature/x`                                     |
+| `gitBranch`                            | git, else OpenCode VCS    | `feature/x`                                     |
 | `gitDefaultBranch`                     | OpenCode VCS              | `main`                                          |
 | `gitBaseBranch`, `gitBaseRef`          | OpenCode VCS base         | `main`, `a1b2c3...`                             |
 | `gitDetached`                          | git                       | `false`                                         |
@@ -115,7 +115,7 @@ Every trace records where the session was working, so traces can be filtered by 
 | `gitWorktree`, `gitMainWorktree`       | git                       | `true`, `/home/me/src/widgets`                  |
 | `gitDirtyFiles`                        | git                       | `3`                                             |
 
-Credentials, query strings and fragments are stripped from remote URLs before they are sent. Keys that cannot be resolved (for example outside a repository) are omitted, and a failing or slow `git` call (2 s timeout) never blocks tracing.
+git is authoritative for the session directory: it wins whenever both sources answer, and OpenCode's VCS view is only used for sessions in the plugin instance's own directory. Credentials, query strings and fragments are stripped from remote URLs before they are sent. Keys that cannot be resolved (for example outside a repository) are omitted, and a failing or slow `git` call (2 s timeout) never blocks tracing.
 
 The plugin also adds `repo:<gitRepo>` and `branch:<gitBranch>` trace tags, merged with any configured `tags`. Both behaviors can be turned off with plugin options:
 

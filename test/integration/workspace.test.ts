@@ -93,26 +93,35 @@ describe("collectWorkspaceContext", () => {
     ).toEqual({ directory: fixture.outside });
   });
 
-  test("lets host-native values win and survives a failing host lookup", async () => {
+  test("lets git win over host values and survives a failing host lookup", async () => {
     const fixture = createGitFixture();
+    const native = () =>
+      Promise.resolve({
+        gitBranch: "unrelated-branch",
+        gitDefaultBranch: "main",
+        vcsProvider: "git",
+        projectID: "project-1",
+        subpath: undefined,
+      });
 
     expect(
-      await collectWorkspaceContext({
-        directory: fixture.worktree,
-        native: () =>
-          Promise.resolve({
-            gitBranch: "native-branch",
-            gitDefaultBranch: "main",
-            projectID: "project-1",
-            subpath: undefined,
-          }),
-      }),
+      await collectWorkspaceContext({ directory: fixture.worktree, native }),
     ).toMatchObject({
-      gitBranch: "native-branch",
+      gitBranch: "feature/x",
       gitDefaultBranch: "main",
+      vcsProvider: "git",
       projectID: "project-1",
       gitRepo: "acme/widgets",
     });
+
+    fixture.detach();
+    expect(
+      await collectWorkspaceContext({ directory: fixture.main, native }),
+    ).toMatchObject({ gitBranch: undefined, gitDetached: true });
+
+    expect(
+      await collectWorkspaceContext({ directory: fixture.outside, native }),
+    ).toEqual({ directory: fixture.outside, projectID: "project-1" });
 
     expect(
       await collectWorkspaceContext({

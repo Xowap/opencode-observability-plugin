@@ -93,15 +93,19 @@ const LangfusePlugin = {
         const workspace = await collectWorkspaceContext({
           directory,
           native: async () => {
-            const scope = { location: { directory } };
-            const [vcs, base] = await Promise.all([
-              attempt(() => ctx.vcs.get(scope)),
-              attempt(() => ctx.vcs.base(scope)),
-            ]);
             // The plugin's own location only describes sessions running in it.
             const location = await attempt(() =>
               ctx.location.directory === directory ? ctx.location : undefined,
             );
+            // OpenCode's VCS view can describe another checkout than the one
+            // requested, so it is only trusted for the plugin's own directory.
+            const scope = { location: { directory } };
+            const [vcs, base] = location
+              ? await Promise.all([
+                  attempt(() => ctx.vcs.get(scope)),
+                  attempt(() => ctx.vcs.base(scope)),
+                ])
+              : [undefined, undefined];
             return {
               subpath: session.subpath,
               projectID: session.projectID,
