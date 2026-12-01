@@ -14,6 +14,7 @@ import { beforeEach, describe, expect, onTestFinished, test, vi } from "vitest";
 
 import SourcePlugin from "../../src/v2.js";
 import { PLUGIN_VERSION } from "../../src/version.js";
+import { createGitFixture } from "./git-fixture.js";
 
 type PluginContext = Parameters<typeof LangfusePlugin.setup>[0];
 type ToolHook = Parameters<PluginContext["tool"]["hook"]>[1];
@@ -40,6 +41,7 @@ const SpanSchema = Schema.Struct({
       key: Schema.String,
       value: Schema.Struct({
         stringValue: Schema.optional(Schema.String),
+        boolValue: Schema.optional(Schema.Boolean),
         arrayValue: Schema.optional(
           Schema.Struct({
             values: Schema.Array(
@@ -1271,6 +1273,200 @@ test("links V2 child sessions prompted before their creation event to the parent
   expect(childGeneration.parentSpanId).toBe(childTurn.spanId);
 });
 
+async function traceWorkspaceTurn(input: {
+  directory: string;
+  options?: PluginContext["options"];
+}) {
+  const { spans, collectorErrors } = await createCollector();
+  const sessionID = Schema.decodeUnknownSync(SessionIDSchema)("v2-workspace");
+  const assistantMessageID = Schema.decodeUnknownSync(MessageIDSchema)(
+    "v2-workspace-assistant",
+  );
+  const tokens = {
+    input: 1,
+    output: 1,
+    reasoning: 0,
+    cache: { read: 0, write: 0 },
+  };
+  const eventsFinished = Promise.withResolvers<undefined>();
+  const sessionHooks = createHookRegistry<SessionHookInputs>();
+  const context = createPluginContext({
+    sessionHook: sessionHooks.register,
+    toolHook: () => Promise.resolve({ dispose: () => Promise.resolve() }),
+    options: input.options,
+    getSession: () =>
+      Promise.resolve({
+        id: sessionID,
+        projectID: "workspace-project",
+        cost: 0,
+        tokens,
+        time: { created: Date.now(), updated: Date.now() },
+        location: { directory: input.directory },
+      }),
+    subscribe: () => ({
+      async *[Symbol.asyncIterator]() {
+        try {
+          await sessionHooks.run("prompt", {
+            sessionID,
+            messageID:
+              Schema.decodeUnknownSync(MessageIDSchema)("v2-workspace-user"),
+            prompt: { text: "Where am I?" },
+            delivery: "steer",
+          });
+          yield {
+            id: "v2-workspace-started",
+            durable: { aggregateID: sessionID, seq: 1, version: 1 as const },
+            type: "session.step.started",
+            created: Date.now(),
+            data: {
+              sessionID,
+              assistantMessageID,
+              agent: Agent.ID.make("build"),
+              model: {
+                id: Model.ID.make("test-model"),
+                providerID: Provider.ID.make("test-provider"),
+              },
+            },
+          };
+          yield {
+            id: "v2-workspace-ended",
+            durable: { aggregateID: sessionID, seq: 2, version: 1 as const },
+            type: "session.step.ended",
+            created: Date.now(),
+            data: {
+              sessionID,
+              assistantMessageID,
+              finish: "stop",
+              cost: 0,
+              tokens,
+            },
+          };
+          yield {
+            id: "v2-workspace-succeeded",
+            durable: { aggregateID: sessionID, seq: 3, version: 1 as const },
+            type: "session.execution.succeeded",
+            created: Date.now(),
+            data: { sessionID },
+          };
+        } finally {
+          eventsFinished.resolve(undefined);
+        }
+      },
+    }),
+  });
+
+  const cleanup = await LangfusePlugin.setup(context);
+  if (!cleanup) {
+    throw new Error("Expected plugin cleanup");
+  }
+  onTestFinished(cleanup);
+  await eventsFinished.promise;
+  expect(collectorErrors).toEqual([]);
+  return spans;
+}
+
+const attributeValue = (span: typeof SpanSchema.Type, key: string) => {
+  const value = span.attributes.find(
+    (attribute) => attribute.key === key,
+  )?.value;
+  return (
+    value?.stringValue ??
+    value?.boolValue ??
+    value?.arrayValue?.values.map((item) => item.stringValue)
+  );
+};
+
+test("stamps the V2 session workspace on every span of the trace", async () => {
+  const fixture = createGitFixture();
+  const spans = await traceWorkspaceTurn({
+    directory: fixture.worktree,
+    options: { tags: ["team:platform"] },
+  });
+
+  const names = spans.map((span) => span.name);
+  expect(names).toEqual(
+    expect.arrayContaining([
+      "opencode.turn",
+      "opencode.message.user",
+      "opencode.generation",
+    ]),
+  );
+  for (const span of spans) {
+    expect(attributeValue(span, "langfuse.trace.metadata.gitBranch")).toBe(
+      "feature/x",
+    );
+    expect(attributeValue(span, "langfuse.trace.metadata.gitRepo")).toBe(
+      "acme/widgets",
+    );
+    expect(attributeValue(span, "langfuse.trace.metadata.directory")).toBe(
+      fixture.worktree,
+    );
+    expect(attributeValue(span, "langfuse.trace.metadata.projectID")).toBe(
+      "workspace-project",
+    );
+    expect(attributeValue(span, "langfuse.trace.metadata.gitWorktree")).toBe(
+      true,
+    );
+    expect(attributeValue(span, "langfuse.trace.metadata.gitRemoteUrl")).toBe(
+      "https://github.com/acme/widgets.git",
+    );
+    expect(attributeValue(span, "langfuse.trace.tags")).toEqual([
+      "team:platform",
+      "repo:acme/widgets",
+      "branch:feature/x",
+    ]);
+    expect(JSON.stringify(span)).not.toContain("s3cret");
+  }
+
+  const turn = spans.find((span) => span.name === "opencode.turn");
+  const generation = spans.find((span) => span.name === "opencode.generation");
+  if (!turn || !generation) {
+    throw new Error("Expected turn and generation spans");
+  }
+  expect(
+    attributeValue(turn, "langfuse.observation.metadata.gitMainWorktree"),
+  ).toBe(fixture.main);
+  expect(
+    attributeValue(generation, "langfuse.observation.metadata.gitBranch"),
+  ).toBeUndefined();
+});
+
+test("omits V2 workspace context when disabled by plugin option", async () => {
+  const fixture = createGitFixture();
+  const spans = await traceWorkspaceTurn({
+    directory: fixture.worktree,
+    options: { workspaceContext: false },
+  });
+
+  expect(spans.length).toBeGreaterThan(0);
+  for (const span of spans) {
+    expect(
+      span.attributes.filter(
+        (attribute) =>
+          attribute.key.startsWith("langfuse.trace.metadata.") ||
+          attribute.key === "langfuse.trace.tags",
+      ),
+    ).toEqual([]);
+  }
+});
+
+test("keeps V2 workspace metadata but skips tags when workspaceTags is false", async () => {
+  const fixture = createGitFixture();
+  const spans = await traceWorkspaceTurn({
+    directory: fixture.worktree,
+    options: { workspaceTags: false },
+  });
+
+  const turn = spans.find((span) => span.name === "opencode.turn");
+  if (!turn) {
+    throw new Error("Expected a turn span");
+  }
+  expect(attributeValue(turn, "langfuse.trace.metadata.gitBranch")).toBe(
+    "feature/x",
+  );
+  expect(attributeValue(turn, "langfuse.trace.tags")).toBeUndefined();
+});
+
 const runtime = vi.hoisted(() => ({
   createLangfuseRuntime: vi.fn(),
   getTraceContext: vi.fn(() => ({})),
@@ -1282,6 +1478,8 @@ const runtime = vi.hoisted(() => ({
   traceToolError: vi.fn(),
   traceToolEnd: vi.fn(),
   rememberSessionParent: vi.fn(),
+  setWorkspaceContext: vi.fn(),
+  forgetWorkspaceContext: vi.fn(),
   startActiveGenerationStep: vi.fn(),
   traceGeneration: vi.fn(),
   traceFailedGenerationStep: vi.fn(),

@@ -91,6 +91,50 @@ export LANGFUSE_USER_ID="your-user-id"
 
 If both `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are non-empty, the plugin uses environment variables instead of reading the config file, so config-file `tags` are ignored too. To set tags when using environment credentials, provide `tags` as a plugin option in the OpenCode config. There is no environment variable for tags.
 
+## Workspace Context
+
+Every trace records where the session was working, so traces can be filtered by repository, branch or worktree. The plugin combines what OpenCode knows about the session with a few read-only `git` queries, re-read on every prompt so branch switches are picked up. Each value is a flat trace metadata key (also set as observation metadata on the `opencode.turn` span):
+
+| Key                                    | Source                    | Example                                         |
+| -------------------------------------- | ------------------------- | ----------------------------------------------- |
+| `directory`                            | OpenCode session location | `/home/me/src/widgets-feature-x`                |
+| `subpath`                              | OpenCode session          | `packages/api`                                  |
+| `projectID`                            | OpenCode session          | `prj_...`                                       |
+| `workspaceID`                          | OpenCode location         | `wrk_...`                                       |
+| `projectDirectory`, `projectCanonical` | OpenCode project          | `/home/me/src/widgets`                          |
+| `vcsProvider`                          | OpenCode VCS              | `git`                                           |
+| `gitBranch`                            | OpenCode VCS, else git    | `feature/x`                                     |
+| `gitDefaultBranch`                     | OpenCode VCS              | `main`                                          |
+| `gitBaseBranch`, `gitBaseRef`          | OpenCode VCS base         | `main`, `a1b2c3...`                             |
+| `gitDetached`                          | git                       | `false`                                         |
+| `gitCommit`                            | git                       | `a1b2c3d4...` (full SHA of `HEAD`)              |
+| `gitUpstream`                          | git                       | `origin/feature/x`                              |
+| `gitRemote`, `gitRemoteUrl`            | git                       | `origin`, `https://github.com/acme/widgets.git` |
+| `gitRepo`                              | git remote, else root dir | `acme/widgets`                                  |
+| `gitRoot`                              | git                       | `/home/me/src/widgets-feature-x`                |
+| `gitWorktree`, `gitMainWorktree`       | git                       | `true`, `/home/me/src/widgets`                  |
+| `gitDirtyFiles`                        | git                       | `3`                                             |
+
+Credentials, query strings and fragments are stripped from remote URLs before they are sent. Keys that cannot be resolved (for example outside a repository) are omitted, and a failing or slow `git` call (2 s timeout) never blocks tracing.
+
+The plugin also adds `repo:<gitRepo>` and `branch:<gitBranch>` trace tags, merged with any configured `tags`. Both behaviors can be turned off with plugin options:
+
+```json
+{
+  "plugins": [
+    {
+      "package": "@langfuse/opencode-observability-plugin",
+      "options": {
+        "workspaceContext": true,
+        "workspaceTags": false
+      }
+    }
+  ]
+}
+```
+
+`workspaceContext: false` disables the metadata and the tags; `workspaceTags: false` keeps the metadata but skips the tags.
+
 ## Contributing
 
 See the [contributing guide](./CONTRIBUTING.md).

@@ -3,8 +3,13 @@ import type { SessionHooks } from "@opencode/plugin/promise/session";
 import { Effect, Schema } from "effect";
 
 import type { ToolDefinition } from "./langfuse.js";
-import { createLangfuseRuntime, decodePluginTags } from "./runtime.js";
+import {
+  createLangfuseRuntime,
+  decodePluginTags,
+  decodeWorkspaceOptions,
+} from "./runtime.js";
 import { PLUGIN_VERSION } from "./version.js";
+import { attempt, collectWorkspaceContext } from "./workspace.js";
 
 const SpanContextSchema = Schema.Struct({
   traceId: Schema.String.check(Schema.isPattern(/^(?!0{32}$)[0-9a-f]{32}$/)),
@@ -73,6 +78,60 @@ const LangfusePlugin = {
       return;
     }
 
+    const workspaceOptions = decodeWorkspaceOptions(ctx.options);
+    // Sessions this instance resolved; a fresh instance resolves again.
+    const workspaceSessions = new Set<string>();
+    // Re-read on every prompt: sessions can be moved, and branches switched.
+    const refreshWorkspace = async (sessionID: string) => {
+      if (!workspaceOptions.enabled) {
+        return;
+      }
+      workspaceSessions.add(sessionID);
+      try {
+        const session = await ctx.session.get({ sessionID });
+        const directory = session.location.directory;
+        const workspace = await collectWorkspaceContext({
+          directory,
+          native: async () => {
+            const scope = { location: { directory } };
+            const [vcs, base] = await Promise.all([
+              attempt(() => ctx.vcs.get(scope)),
+              attempt(() => ctx.vcs.base(scope)),
+            ]);
+            // The plugin's own location only describes sessions running in it.
+            const location = await attempt(() =>
+              ctx.location.directory === directory ? ctx.location : undefined,
+            );
+            return {
+              subpath: session.subpath,
+              projectID: session.projectID,
+              workspaceID: location?.workspaceID,
+              projectDirectory:
+                location?.project.id === session.projectID
+                  ? location.project.directory
+                  : undefined,
+              projectCanonical:
+                location?.project.id === session.projectID
+                  ? location.project.canonical
+                  : undefined,
+              vcsProvider: vcs?.data.provider,
+              gitBranch: vcs?.data.branch.current,
+              gitDefaultBranch: vcs?.data.branch.default,
+              gitBaseBranch: base?.data?.name,
+              gitBaseRef: base?.data?.ref,
+            };
+          },
+        });
+        langfuse.setWorkspaceContext({
+          sessionID,
+          workspace,
+          tags: workspaceOptions.tags,
+        });
+      } catch (error) {
+        console.warn(`Langfuse workspace lookup failed: ${String(error)}`);
+      }
+    };
+
     // Storage survives plugin replacement; live spans and event subscriptions do not.
     const restoreTraceContext = async (
       sessionID: string,
@@ -136,6 +195,7 @@ const LangfusePlugin = {
 
     registrations.push(
       await ctx.session.hook("prompt", async (input) => {
+        const workspace = refreshWorkspace(input.sessionID);
         // OpenCode can prompt a child session before session.created reaches the event loop.
         if (!resolvedSessionParents.has(input.sessionID)) {
           try {
@@ -154,6 +214,8 @@ const LangfusePlugin = {
           }
         }
         userMessageIDs.set(input.sessionID, input.messageID);
+        // The turn span must start after the workspace is known to carry it.
+        await workspace;
         langfuse.traceUserPrompt({
           sessionID: input.sessionID,
           messageID: input.messageID,
@@ -283,6 +345,10 @@ const LangfusePlugin = {
           }
 
           if (event.type === "session.step.started") {
+            // A replaced plugin instance resumes mid-turn without the prompt hook.
+            if (!workspaceSessions.has(event.data.sessionID)) {
+              await refreshWorkspace(event.data.sessionID);
+            }
             await restoreTraceContext(event.data.sessionID, undefined);
             generationDetails.set(event.data.assistantMessageID, {
               sessionID: event.data.sessionID,
@@ -436,6 +502,8 @@ const LangfusePlugin = {
 
           if (event.type === "session.deleted") {
             langfuse.clearSessionTraceState(event.data.sessionID);
+            langfuse.forgetWorkspaceContext(event.data.sessionID);
+            workspaceSessions.delete(event.data.sessionID);
             resolvedSessionParents.delete(event.data.sessionID);
             try {
               let after: string | undefined;

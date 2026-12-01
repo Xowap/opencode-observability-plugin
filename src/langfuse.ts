@@ -14,6 +14,7 @@ import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
 import { Context as EffectContext, Effect } from "effect";
 
 import { PLUGIN_VERSION } from "./version.js";
+import { workspaceTags, type WorkspaceContext } from "./workspace.js";
 
 // Parent spans stay local to the plugin, even when the host has its own provider.
 const context = new AsyncLocalStorageContextManager();
@@ -276,6 +277,27 @@ export class LangfuseClient {
         this.traceState.latestTurnObservationsBySession.delete(activeSessionID);
       }
     }
+  }
+
+  /**
+   * Records where a session works (directory, repository, branch...). Spans
+   * started for the session afterwards carry it as trace metadata; `tags`
+   * adds `repo:` and `branch:` trace tags on top of any configured ones.
+   */
+  setWorkspaceContext(input: {
+    sessionID: string;
+    workspace: WorkspaceContext;
+    tags: boolean;
+  }) {
+    this.traceState.workspaceContexts.set(input.sessionID, {
+      workspace: input.workspace,
+      tags: input.tags,
+    });
+  }
+
+  /** Drops a deleted session's workspace so the process-wide map stays bounded. */
+  forgetWorkspaceContext(sessionID: string) {
+    this.traceState.workspaceContexts.delete(sessionID);
   }
 
   rememberSessionParent(input: {
@@ -1693,7 +1715,10 @@ export type LangfuseTraceState = {
   sessionParentIds: Map<string, string>;
   sessionHistories: Map<string, SessionHistory>;
   pendingUserMessageIdsBySession: Map<string, string>;
+  workspaceContexts: Map<string, WorkspaceState>;
 };
+
+type WorkspaceState = { workspace: WorkspaceContext; tags: boolean };
 
 export type MessagePart = Extract<
   Parameters<NonNullable<Hooks["event"]>>[0]["event"],
@@ -2023,6 +2048,51 @@ const makeOpencodeVersionSpanProcessor = (version: string) =>
     forceFlush: () => Promise.resolve(),
   }) satisfies SpanProcessor;
 
+// Stamps the session's workspace onto every span. Trace metadata keys are
+// flat so each one can be filtered on in the Langfuse UI; the turn span also
+// carries them as observation metadata for observation-level queries.
+const makeWorkspaceSpanProcessor = (workspaces: Map<string, WorkspaceState>) =>
+  ({
+    onStart: (span: Span) => {
+      const sessionID = span.attributes["session.id"];
+      const state =
+        typeof sessionID === "string" ? workspaces.get(sessionID) : undefined;
+      if (!state) {
+        return;
+      }
+
+      for (const [key, value] of Object.entries<unknown>(state.workspace)) {
+        if (
+          typeof value !== "string" &&
+          typeof value !== "number" &&
+          typeof value !== "boolean"
+        ) {
+          continue;
+        }
+        span.setAttribute(`langfuse.trace.metadata.${key}`, value);
+        if (span.name === "opencode.turn") {
+          span.setAttribute(`langfuse.observation.metadata.${key}`, value);
+        }
+      }
+
+      if (state.tags) {
+        const extra = workspaceTags(state.workspace);
+        if (extra.length > 0) {
+          const existing = span.attributes["langfuse.trace.tags"];
+          const configured = Array.isArray(existing)
+            ? existing.filter((tag) => typeof tag === "string")
+            : [];
+          span.setAttribute("langfuse.trace.tags", [
+            ...new Set([...configured, ...extra]),
+          ]);
+        }
+      }
+    },
+    onEnd: () => undefined,
+    shutdown: () => Promise.resolve(),
+    forceFlush: () => Promise.resolve(),
+  }) satisfies SpanProcessor;
+
 // Langfuse's OTEL processor may auto-mark exported spans as app roots, this overrides that.
 const makeAppRootSpanProcessor = (tracerName: string) =>
   ({
@@ -2053,6 +2123,7 @@ export const createLangfuseClient = (input: {
 }) =>
   Effect.sync(() => {
     const tracerName = "opencode-langfuse-plugin";
+    const workspaceContexts = new Map<string, WorkspaceState>();
     const processor = new LangfuseSpanProcessor({
       publicKey: input.publicKey,
       secretKey: input.secretKey,
@@ -2081,6 +2152,8 @@ export const createLangfuseClient = (input: {
         ...(input.tags != null && input.tags.length > 0
           ? [makeTagsSpanProcessor(input.tags)]
           : []),
+        // Runs after the tags processor so workspace tags merge with them.
+        makeWorkspaceSpanProcessor(workspaceContexts),
         processor,
         makeAppRootSpanProcessor(tracerName),
       ],
@@ -2108,6 +2181,7 @@ export const createLangfuseClient = (input: {
       sessionParentIds: new Map<string, string>(),
       sessionHistories: new Map<string, SessionHistory>(),
       pendingUserMessageIdsBySession: new Map<string, string>(),
+      workspaceContexts,
     };
 
     return new LangfuseClient({

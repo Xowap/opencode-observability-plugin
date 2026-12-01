@@ -1,4 +1,4 @@
-import type { Hooks, Plugin } from "@opencode-ai/plugin";
+import type { Hooks, Plugin, PluginInput } from "@opencode-ai/plugin";
 import { Effect, Layer, Option, Schema } from "effect";
 
 import {
@@ -7,7 +7,11 @@ import {
   type ToolDefinition,
 } from "./langfuse.js";
 import { OpencodeClientService } from "./opencode.js";
-import { createLangfuseRuntime, decodePluginTags } from "./runtime.js";
+import {
+  createLangfuseRuntime,
+  decodePluginTags,
+  decodeWorkspaceOptions,
+} from "./runtime.js";
 import {
   McpContentSchema,
   McpToolResultSchema,
@@ -15,6 +19,7 @@ import {
   type OpencodeEvent,
 } from "./schema.js";
 import { log } from "./utils.js";
+import { collectWorkspaceContext } from "./workspace.js";
 
 const refreshSessionHistory = (sessionID: string) =>
   Effect.gen(function* () {
@@ -89,6 +94,7 @@ const eventHook = (event: OpencodeEvent) =>
       langfuse.rememberSessionParent({
         sessionID: event.properties.info.id,
       });
+      langfuse.forgetWorkspaceContext(event.properties.info.id);
     }
 
     if (event.type === "session.error" && event.properties.sessionID != null) {
@@ -336,7 +342,12 @@ const normalizeToolResult = (tool: string, output: unknown) => {
   return { title: tool, output: "", isError: false, unexpected: true };
 };
 
-const main = (tags: string[] | undefined) =>
+const main = (
+  tags: string[] | undefined,
+  workspaceInput: Pick<PluginInput, "directory" | "worktree" | "project"> & {
+    options: ReturnType<typeof decodeWorkspaceOptions>;
+  },
+) =>
   Effect.gen(function* () {
     const opencode = yield* OpencodeClientService;
     const disableTracing = (error: { readonly message: string }) =>
@@ -451,6 +462,26 @@ const main = (tags: string[] | undefined) =>
               tools = yield* Effect.promise(() => pendingTools);
             }
 
+            if (workspaceInput.options.enabled) {
+              // Re-read on every message so branch switches are picked up.
+              const workspace = yield* Effect.promise(() =>
+                collectWorkspaceContext({
+                  directory: workspaceInput.directory,
+                  native: () =>
+                    Promise.resolve({
+                      projectID: workspaceInput.project.id,
+                      projectDirectory: workspaceInput.worktree,
+                      vcsProvider: workspaceInput.project.vcs,
+                    }),
+                }),
+              );
+              langfuse.setWorkspaceContext({
+                sessionID: input.sessionID,
+                workspace,
+                tags: workspaceInput.options.tags,
+              });
+            }
+
             yield* Effect.sync(() => {
               langfuse.traceUserMessage({
                 sessionID: input.sessionID,
@@ -529,7 +560,10 @@ const main = (tags: string[] | undefined) =>
     return hooks;
   });
 
-const LangfusePlugin: Plugin = async ({ client }, options) => {
+const LangfusePlugin: Plugin = async (
+  { client, directory, worktree, project },
+  options,
+) => {
   const clientLayer = Layer.succeed(OpencodeClientService, client);
   const tags = decodePluginTags(options);
 
@@ -542,7 +576,14 @@ const LangfusePlugin: Plugin = async ({ client }, options) => {
     );
   }
 
-  return Effect.runPromise(main(tags).pipe(Effect.provide(clientLayer)));
+  return Effect.runPromise(
+    main(tags, {
+      directory,
+      worktree,
+      project,
+      options: decodeWorkspaceOptions(options),
+    }).pipe(Effect.provide(clientLayer)),
+  );
 };
 
 export default LangfusePlugin;

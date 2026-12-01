@@ -54,7 +54,8 @@
   },
   "knip": {
     "ignore": [
-      "dist/**"
+      "dist/**",
+      "test/integration/git-fixture.ts"
     ],
     "ignoreDependencies": [
       "@langfuse/otel!",

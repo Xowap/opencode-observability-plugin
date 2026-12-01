@@ -31,6 +31,30 @@ const PluginOptionsSchema = Schema.Struct({
   tags: Schema.optional(TagsArraySchema),
 });
 
+const WorkspaceOptionsSchema = Schema.Struct({
+  workspaceContext: Schema.optional(Schema.Boolean),
+  workspaceTags: Schema.optional(Schema.Boolean),
+});
+
+// Workspace context (directory, repository, branch...) is on by default.
+// Each option is decoded on its own so one malformed value keeps the defaults.
+export const decodeWorkspaceOptions = (options: unknown) => {
+  const decoded = Schema.decodeUnknownOption(WorkspaceOptionsSchema)(
+    typeof options === "object" && options !== null
+      ? Object.fromEntries(
+          Object.entries(options).filter(
+            ([key, value]) =>
+              (key === "workspaceContext" || key === "workspaceTags") &&
+              typeof value === "boolean",
+          ),
+        )
+      : {},
+  );
+  const value = Option.isSome(decoded) ? decoded.value : {};
+  const enabled = value.workspaceContext ?? true;
+  return { enabled, tags: enabled && (value.workspaceTags ?? true) };
+};
+
 // Decodes the optional `tags` plugin option. Unknown or malformed values are
 // dropped so a bad option never disables tracing for the rest of the config.
 export const decodePluginTags = (options: unknown) => {
